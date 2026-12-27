@@ -17367,6 +17367,15 @@ fn dispatch_input_inner(
     Ok(())
 }
 
+#[inline]
+const fn should_release_win_modifier_vk(
+    held_mod_mask: u8,
+    mod_bit: u8,
+    os_key_down: bool,
+) -> bool {
+    (held_mod_mask & mod_bit) != 0 || os_key_down
+}
+
 fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) -> bool {
     release_all_modifiers_with_state_ex(state, false)
 }
@@ -17389,23 +17398,30 @@ fn release_all_modifiers_with_state_ex(
         return true;
     }
     cancel_all_active_win_touches(reset_touch_init);
-    const SPECIFIC_MOD_VKS: [(u16, u16); 8] = [
-        (0xA2, 0xE0), // VK_LCONTROL
-        (0xA3, 0xE4), // VK_RCONTROL
-        (0xA0, 0xE1), // VK_LSHIFT
-        (0xA1, 0xE5), // VK_RSHIFT
-        (0xA4, 0xE2), // VK_LMENU
-        (0xA5, 0xE6), // VK_RMENU
-        (0x5B, 0xE3), // VK_LWIN
-        (0x5C, 0xE7), // VK_RWIN
+    let held_mod_mask = state.as_ref().map_or(0, |st| st.held_modifier_mask);
+    const SPECIFIC_MOD_VKS: [(u8, u16, u16); 8] = [
+        (0x01, 0xA2, 0xE0), // VK_LCONTROL
+        (0x10, 0xA3, 0xE4), // VK_RCONTROL
+        (0x02, 0xA0, 0xE1), // VK_LSHIFT
+        (0x20, 0xA1, 0xE5), // VK_RSHIFT
+        (0x04, 0xA4, 0xE2), // VK_LMENU
+        (0x40, 0xA5, 0xE6), // VK_RMENU
+        (0x08, 0x5B, 0xE3), // VK_LWIN
+        (0x80, 0x5C, 0xE7), // VK_RWIN
     ];
-    const GENERIC_MOD_VKS: [u16; 3] = [
-        0x11, // VK_CONTROL
-        0x10, // VK_SHIFT
-        0x12, // VK_MENU
+    const GENERIC_MOD_VKS: [(u8, u16); 3] = [
+        (0x11, 0x11), // VK_CONTROL
+        (0x22, 0x10), // VK_SHIFT
+        (0x44, 0x12), // VK_MENU
     ];
+    let mut released_mod_mask = 0u8;
     let mut batch = Vec::with_capacity(24);
-    for &(vk, hid) in &SPECIFIC_MOD_VKS {
+    for &(mod_bit, vk, hid) in &SPECIFIC_MOD_VKS {
+        let os_down = (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0;
+        if !should_release_win_modifier_vk(held_mod_mask, mod_bit, os_down) {
+            continue;
+        }
+        released_mod_mask |= mod_bit;
         let scan = unsafe { MapVirtualKeyW(u32::from(vk), 0) } as u16;
         let ext = if super::is_windows_extended_vk(vk, hid) {
             KEYEVENTF_EXTENDEDKEY
@@ -17439,7 +17455,11 @@ fn release_all_modifiers_with_state_ex(
             },
         });
     }
-    for &vk in &GENERIC_MOD_VKS {
+    for &(family_mask, vk) in &GENERIC_MOD_VKS {
+        let os_down = (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0;
+        if !should_release_win_modifier_vk(released_mod_mask, family_mask, os_down) {
+            continue;
+        }
         let scan = unsafe { MapVirtualKeyW(u32::from(vk), 0) } as u16;
         batch.push(INPUT {
             r#type: INPUT_KEYBOARD,
@@ -24220,5 +24240,15 @@ mod win_unit_tests {
                 "expected password-change label {rejected:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn win_release_all_modifiers_skips_unheld_and_releases_tracked_or_os_down() {
+        assert!(!should_release_win_modifier_vk(0x00, 0x02, false));
+        assert!(should_release_win_modifier_vk(0x02, 0x02, false));
+        assert!(should_release_win_modifier_vk(0x00, 0x02, true));
+        assert!(!should_release_win_modifier_vk(0x01, 0x02, false));
+        assert!(should_release_win_modifier_vk(0x02, 0x22, false));
+        assert!(!should_release_win_modifier_vk(0x01, 0x22, false));
     }
 }

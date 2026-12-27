@@ -7815,6 +7815,17 @@ fn schedule_linux_power_suspend(hibernate: bool) -> Result<String, String> {
     ))
 }
 
+/// Returns the `KEY_LEFTSHIFT` tap duration (ms) for Linux `wake_screen`.
+///
+/// Only tap `KEY_LEFTSHIFT` on pre-login or locked sessions (`prelogin || locked`),
+/// never inside an unlocked user desktop session (even when `prefer_drm` is enabled),
+/// so periodic DPMS wake nudges never toggle fcitx/fcitx5/ibus/Sogou IME state.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+const fn linux_wake_screen_shift_tap_ms(prelogin: bool, locked: bool) -> u64 {
+    if prelogin || locked { 80 } else { 0 }
+}
+
 #[cfg(target_os = "linux")]
 fn inject_linux_hid_chord(
     modifiers: u8,
@@ -8057,10 +8068,11 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                                 Ok(()) => ok_steps += 1,
                                 Err(e) => errs.push(format!("ptr2({dx2},{dy2}): {e}")),
                             }
-                            // Tap harmless KEY_LEFTSHIFT (80ms) on pre-login/lockscreen/DRM-preferred
-                            // hosts so GDM/Mutter wakes reliably even if it coalesces relative motion,
-                            // without toggling fcitx5/ibus IME inside a normal unlocked user session.
-                            let shift_ms = if escalate_wake { 80u64 } else { 0u64 };
+                            // Tap harmless KEY_LEFTSHIFT (80ms) strictly on pre-login/lockscreen
+                            // sessions (`prelogin || locked`) so GDM/Mutter wakes reliably even if
+                            // it coalesces relative motion, without toggling fcitx/fcitx5/ibus/Sogou
+                            // IME inside unlocked user sessions (including `prefer_drm`).
+                            let shift_ms = linux_wake_screen_shift_tap_ms(prelogin, locked);
                             if shift_ms > 0 {
                                 match dispatch_input(
                                     &mon,
@@ -12095,5 +12107,13 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
         assert_eq!(compute_still_capture_backoff_fps(12, 2_500), 8);
         assert_eq!(compute_still_capture_backoff_fps(3, 10_000), 3);
         assert_eq!(compute_still_capture_backoff_fps(0, 0), 1);
+    }
+
+    #[test]
+    fn linux_wake_screen_only_taps_shift_on_prelogin_or_lockscreen() {
+        assert_eq!(linux_wake_screen_shift_tap_ms(false, false), 0);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, false), 80);
+        assert_eq!(linux_wake_screen_shift_tap_ms(false, true), 80);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, true), 80);
     }
 }
