@@ -143,6 +143,7 @@ import {
   keyboardEventLockFlags,
   keyboardEventModifiersMask,
   modifierBitForDomCode,
+  modifierMaskForDomCodes,
   normalizeModifiersForKeyUp,
   reconcileStaleHeldModifiers,
   resolveKeyboardEventHid,
@@ -9978,6 +9979,7 @@ export default function App() {
       activeTargetNodeKind === "kuku_vm_instance" ||
       Boolean(activeTargetObjRef.current?.capabilities.input.hid_keyboard);
     const macChordTimers = new Map<string, number>();
+    const nativeSwallowedModCodes = new Set<string>();
 
     const clearMacChordTimer = (code: string) => {
       const tId = macChordTimers.get(code);
@@ -10051,6 +10053,7 @@ export default function App() {
         void remoteApi.sendRemoteHidKey(activeHostId, u, false, 0);
       }
       heldHidUsagesRef.current.clear();
+      nativeSwallowedModCodes.clear();
       if (stickyModifiersRef.current !== 0) {
         stickyModifiersRef.current = 0;
         setStickyModifiers(0);
@@ -10453,7 +10456,13 @@ export default function App() {
           }
         }
       }
-      const chordMods = keyboardEventModifiersMask(e) | stickyModifiersRef.current;
+      const nativeSwallowedMask = modifierMaskForDomCodes(nativeSwallowedModCodes);
+      const effRawCtrl = e.ctrlKey || (nativeSwallowedMask & 0x01) !== 0;
+      const effRawShift = e.shiftKey || (nativeSwallowedMask & 0x02) !== 0;
+      const effRawAlt = e.altKey || (nativeSwallowedMask & 0x04) !== 0;
+      const effRawMeta = e.metaKey || (nativeSwallowedMask & 0x08) !== 0;
+      const chordMods =
+        keyboardEventModifiersMask(e) | stickyModifiersRef.current | nativeSwallowedMask;
       const adaptedChordProbe = activeIsDesktop
         ? adaptHidForTargetDesktop(
             resolvedKey?.usage ?? 0,
@@ -10467,10 +10476,10 @@ export default function App() {
         isDesktopTarget: activeIsDesktop,
         targetNodeKind: targetNow.capabilities.node_kind,
         adaptedModifiers: adaptedChordProbe ? adaptedChordProbe.modifiers : chordMods,
-        rawCtrl: e.ctrlKey,
-        rawMeta: e.metaKey,
-        rawAlt: e.altKey,
-        rawShift: e.shiftKey,
+        rawCtrl: effRawCtrl,
+        rawMeta: effRawMeta,
+        rawAlt: effRawAlt,
+        rawShift: effRawShift,
         localMac: isLocalMacClient(),
       });
       const canSyncClipboardTarget =
@@ -10493,10 +10502,10 @@ export default function App() {
           isDesktopTarget: activeIsDesktop,
           targetNodeKind: targetNow.capabilities.node_kind,
           adaptedModifiers: adaptedChordProbe ? adaptedChordProbe.modifiers : chordMods,
-          rawCtrl: e.ctrlKey,
-          rawMeta: e.metaKey,
-          rawAlt: e.altKey,
-          rawShift: e.shiftKey,
+          rawCtrl: effRawCtrl,
+          rawMeta: effRawMeta,
+          rawAlt: effRawAlt,
+          rawShift: effRawShift,
           localMac: isLocalMacClient(),
           code: effCode,
         });
@@ -10516,7 +10525,7 @@ export default function App() {
         lastStageUserInputAtRef.current = performance.now();
         const stickyMask = stickyModifiersRef.current | heldEdgeModifiersRef.current;
         const rawMods = activeIsDesktop
-          ? keyboardEventModifiersMask(e) | stickyMask
+          ? keyboardEventModifiersMask(e) | stickyMask | nativeSwallowedMask
           : 0;
         const lockFlags = activeIsDesktop
           ? strictPassthrough
@@ -10544,7 +10553,7 @@ export default function App() {
               alt: e.altKey,
               meta: e.metaKey,
             },
-            { exemptCode: effCode, stickyMask }
+            { exemptCode: effCode, stickyMask, nativeSwallowedMask }
           );
           for (const staleUsage of staleModUsages) {
             void remoteApi.sendRemoteHidKey(
@@ -10747,12 +10756,13 @@ export default function App() {
         clearMacChordTimer(effUpCode);
         heldHidUsagesRef.current.delete(effUpCode);
         const stickyMask = stickyModifiersRef.current | heldEdgeModifiersRef.current;
+        const nativeSwallowedMask = modifierMaskForDomCodes(nativeSwallowedModCodes);
         const rawMods = activeIsDesktop
           ? normalizeModifiersForKeyUp(
-              keyboardEventModifiersMask(e) | stickyMask,
+              keyboardEventModifiersMask(e) | stickyMask | nativeSwallowedMask,
               effUpCode,
               heldHidUsagesRef.current,
-              stickyMask
+              stickyMask | nativeSwallowedMask
             )
           : 0;
         const lockFlags = activeIsDesktop
@@ -10781,7 +10791,7 @@ export default function App() {
               alt: e.altKey,
               meta: e.metaKey,
             },
-            { exemptCode: effUpCode, stickyMask }
+            { exemptCode: effUpCode, stickyMask, nativeSwallowedMask }
           );
           for (const staleUsage of staleModUsages) {
             void remoteApi.sendRemoteHidKey(
@@ -10881,6 +10891,9 @@ export default function App() {
       capsLock,
       numLock
     ) => {
+      if (!down && modifierBitForDomCode(code) !== 0) {
+        nativeSwallowedModCodes.delete(code);
+      }
       const activeEl = document.activeElement as HTMLElement | null;
       const isEditableActive = isLocalEditableElement(activeEl);
       if (isEditableActive) {
@@ -11113,10 +11126,18 @@ export default function App() {
             lockFlags
           );
         }
+        for (const modCode of Array.from(nativeSwallowedModCodes)) {
+          if (!heldHidUsagesRef.current.has(modCode)) {
+            nativeSwallowedModCodes.delete(modCode);
+          }
+        }
       }
       if (down) {
         if (!repeat && adapted.usage !== 0x39 && adapted.usage !== 0x47 && adapted.usage !== 0x53) {
           heldHidUsagesRef.current.set(code, adapted.usage);
+          if (modifierBitForDomCode(code) !== 0) {
+            nativeSwallowedModCodes.add(code);
+          }
         }
         void remoteApi.sendRemoteHidKey(
           hostNow.host_id,
@@ -11470,6 +11491,7 @@ export default function App() {
       window.removeEventListener("gestureend", onWebKitGestureEnd as EventListener);
       quickExitRef.current.reset();
       releaseAllHeldKeys();
+      nativeSwallowedModCodes.clear();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);

@@ -7904,13 +7904,26 @@ fn schedule_linux_power_suspend(hibernate: bool) -> Result<String, String> {
 
 /// Returns the `KEY_LEFTSHIFT` tap duration (ms) for Linux `wake_screen`.
 ///
-/// Only tap `KEY_LEFTSHIFT` on pre-login or locked sessions (`prelogin || locked`),
-/// never inside an unlocked user desktop session (even when `prefer_drm` is enabled),
-/// so periodic DPMS wake nudges never toggle fcitx/fcitx5/ibus/Sogou IME state.
+/// Only tap `KEY_LEFTSHIFT` when the active graphical seat is actually at a pre-login greeter
+/// or lockscreen, never inside an unlocked user desktop session. When an unlocked user GUI
+/// delegates `wake_screen` via `helper_send_key_combo` to the root `kuku-remote.service`
+/// daemon, process-level `is_linux_prelogin_service_mode()` stays `true` even after yielding
+/// to the user session, so the root daemon must require fresh `logind` greeter/lock
+/// verification (`prelogin_or_lock_verified`) before tapping Shift.
 #[cfg(any(target_os = "linux", test))]
 #[inline]
-const fn linux_wake_screen_shift_tap_ms(prelogin: bool, locked: bool) -> u64 {
-    if prelogin || locked { 80 } else { 0 }
+const fn linux_wake_screen_shift_tap_ms(
+    prelogin_service_mode: bool,
+    prelogin_or_lock_verified: bool,
+    session_locked: bool,
+) -> u64 {
+    if prelogin_service_mode {
+        if prelogin_or_lock_verified { 80 } else { 0 }
+    } else if session_locked {
+        80
+    } else {
+        0
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -8080,16 +8093,21 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                             xset_ok = dpms_ok || reset_ok;
                         }
                         let wayland = is_wayland_session();
-                        let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+                        let prelogin_service = crate::linux_service::is_linux_prelogin_service_mode();
                         let locked = is_session_locked_fast();
+                        let prelogin_or_lock_verified = if prelogin_service {
+                            verify_linux_lock_or_prelogin_fresh()
+                        } else {
+                            false
+                        };
                         let prefer_drm = super::is_linux_prefer_drm_capture();
-                        let escalate_wake = prelogin || locked || prefer_drm;
+                        let escalate_wake = prelogin_service || locked || prefer_drm;
                         let mut ok_steps = 0u32;
                         let mut errs: Vec<String> = Vec::new();
                         let mut attempted_input = false;
                         let mut detail = format!("xset_ok={xset_ok}");
                         if wayland
-                            || prelogin
+                            || prelogin_service
                             || ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
                             || crate::linux::helper_ipc::is_helper_connected_or_available()
                         {
@@ -8156,10 +8174,15 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                                 Err(e) => errs.push(format!("ptr2({dx2},{dy2}): {e}")),
                             }
                             // Tap harmless KEY_LEFTSHIFT (80ms) strictly on pre-login/lockscreen
-                            // sessions (`prelogin || locked`) so GDM/Mutter wakes reliably even if
-                            // it coalesces relative motion, without toggling fcitx/fcitx5/ibus/Sogou
-                            // IME inside unlocked user sessions (including `prefer_drm`).
-                            let shift_ms = linux_wake_screen_shift_tap_ms(prelogin, locked);
+                            // sessions (requiring fresh `logind` verification in the root daemon)
+                            // so GDM/Mutter wakes reliably even if it coalesces relative motion,
+                            // without toggling fcitx/fcitx5/ibus/Sogou IME inside unlocked user
+                            // sessions (including `prefer_drm` and root-helper IPC delegation).
+                            let shift_ms = linux_wake_screen_shift_tap_ms(
+                                prelogin_service,
+                                prelogin_or_lock_verified,
+                                locked,
+                            );
                             if shift_ms > 0 {
                                 match dispatch_input(
                                     &mon,
@@ -8193,8 +8216,12 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                             }
                             detail = format!(
                                 "mode={} xset_ok={xset_ok} ok_steps={ok_steps} ptr=({dx1},{dy1})->({dx2},{dy2}) shift_ms={shift_ms} errs={}",
-                                if prelogin {
-                                    "prelogin"
+                                if prelogin_service {
+                                    if prelogin_or_lock_verified {
+                                        "prelogin_or_locked"
+                                    } else {
+                                        "helper_unlocked"
+                                    }
                                 } else if locked {
                                     "locked"
                                 } else if prefer_drm {
@@ -12198,10 +12225,14 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
 
     #[test]
     fn linux_wake_screen_only_taps_shift_on_prelogin_or_lockscreen() {
-        assert_eq!(linux_wake_screen_shift_tap_ms(false, false), 0);
-        assert_eq!(linux_wake_screen_shift_tap_ms(true, false), 80);
-        assert_eq!(linux_wake_screen_shift_tap_ms(false, true), 80);
-        assert_eq!(linux_wake_screen_shift_tap_ms(true, true), 80);
+        assert_eq!(linux_wake_screen_shift_tap_ms(false, false, false), 0);
+        assert_eq!(linux_wake_screen_shift_tap_ms(false, false, true), 80);
+        // Root kuku-remote.service acting as helper for unlocked GUI or hosting an unlocked desktop
+        // must NEVER tap Shift unless fresh logind verification confirms greeter/lockscreen.
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, false, false), 0);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, false, true), 0);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, true, false), 80);
+        assert_eq!(linux_wake_screen_shift_tap_ms(true, true, true), 80);
     }
 
     #[test]
